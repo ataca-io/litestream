@@ -234,3 +234,47 @@ func TestSnapshotReadCloser_CloseWaitsForEncoder(t *testing.T) {
 		}
 	})
 }
+
+func TestDB_CRC64RejectsActiveSnapshot(t *testing.T) {
+	for _, completion := range []string{"close", "eof"} {
+		t.Run(completion, func(t *testing.T) {
+			db, sqldb := shutdownDB(t, &testReplicaClient{dir: t.TempDir()})
+			before, _, err := db.CRC64(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.ExecContext(t.Context(), `UPDATE t SET data = zeroblob(131072)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			position, reader, err := db.SnapshotReader(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.(io.Closer).Close()
+			if _, _, err := db.CRC64(t.Context()); err == nil {
+				t.Error("CRC64 succeeded while an active snapshot prevented checkpointing")
+			}
+			if completion == "eof" {
+				if _, err := io.Copy(io.Discard, reader); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := reader.(io.Closer).Close(); err != nil {
+				t.Fatal(err)
+			}
+			after, checksumPosition, err := db.CRC64(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after == before {
+				t.Error("CRC64 returned the checksum from before the acknowledged write")
+			}
+			if checksumPosition.TXID < position.TXID {
+				t.Fatalf("CRC64 TXID=%s, want at least %s", checksumPosition.TXID, position.TXID)
+			}
+		})
+	}
+}

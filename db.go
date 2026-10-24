@@ -2795,15 +2795,18 @@ func (db *DB) monitor() {
 }
 
 // CRC64 returns a CRC-64 ISO checksum of the database and its current position.
-//
-// This function obtains a read lock so it prevents syncs from occurring until
-// the operation is complete. The database will still be usable but it will be
-// unable to checkpoint during this time.
-//
-// If dst is set, the database file is copied to that location before checksum.
+// It blocks syncs and checkpoints while computing the checksum.
+// It returns a transient error while a snapshot encoder is active.
 func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 	db.execMu.Lock()
 	defer db.execMu.Unlock()
+
+	db.snapshotReaders.Lock()
+	snapshotActive := len(db.snapshotReaders.m) != 0
+	db.snapshotReaders.Unlock()
+	if snapshotActive {
+		return 0, ltx.Pos{}, fmt.Errorf("cannot checksum database while a snapshot encoder is active")
+	}
 
 	exec, err := db.newSyncExecutor(ctx)
 	if err != nil {
