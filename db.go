@@ -76,6 +76,11 @@ type DB struct {
 	syncState syncState
 	syncDiag  diagState
 
+	snapshotReaders struct {
+		sync.Mutex
+		m map[*snapshotReadCloser]struct{}
+	}
+
 	// last file info for each level
 	maxLTXFileInfos struct {
 		sync.Mutex
@@ -301,6 +306,7 @@ func NewDB(path string) *DB {
 		Logger:               slog.With(LogKeyDB, filepath.Base(path)),
 	}
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
+	db.snapshotReaders.m = make(map[*snapshotReadCloser]struct{})
 
 	db.dbSizeGauge = dbSizeGaugeVec.WithLabelValues(db.path)
 	db.walSizeGauge = walSizeGaugeVec.WithLabelValues(db.path)
@@ -770,6 +776,8 @@ func (db *DB) Close(ctx context.Context) (err error) {
 
 	db.execMu.Lock()
 	defer db.execMu.Unlock()
+
+	db.closeSnapshotReaders()
 
 	// Perform a final db sync, if initialized.
 	if db.db != nil {
@@ -2334,12 +2342,30 @@ func (db *DB) execCheckpoint(ctx context.Context, mode string) (err error) {
 	return nil
 }
 
-// SnapshotReader returns the current position of the database & a reader that contains a full database snapshot.
+type snapshotReadCloser struct {
+	*io.PipeReader
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (r *snapshotReadCloser) Close() error {
+	r.closeOnce.Do(func() { r.closeErr = r.PipeReader.Close() })
+	<-r.done
+	return r.closeErr
+}
+
+// SnapshotReader returns the database position and a full database snapshot.
+// The returned io.Reader implements io.Closer; Close aborts and joins encoding.
+// Close abandoned readers to release checkpoint protection.
 func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
 	db.execMu.Lock()
+	defer db.execMu.Unlock()
+	if !db.IsOpen() || db.ctx.Err() != nil {
+		return ltx.Pos{}, nil, ErrDatabaseNotOpen
+	}
 	pageSize := db.PageSize()
 	pos, err := db.Pos()
-	db.execMu.Unlock()
 
 	if pageSize == 0 {
 		db.Logger.Debug("page size not initialized yet", "pageSize", 0)
@@ -2351,21 +2377,32 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
 
 	db.Logger.Debug("snapshot", "txid", pos.TXID.String())
 
-	// Prevent internal checkpoints during sync.
+	// Prevent internal checkpoints until encoding completes.
 	db.chkMu.RLock()
-	defer db.chkMu.RUnlock()
 
 	// TODO(ltx): Read database size from database header.
 
 	fi, err := db.f.Stat()
 	if err != nil {
+		db.chkMu.RUnlock()
 		return pos, nil, err
 	}
 	commit := uint32(fi.Size() / int64(pageSize))
 
 	// Execute encoding in a separate goroutine so the caller can initialize before reading.
 	pr, pw := io.Pipe()
+	r := &snapshotReadCloser{PipeReader: pr, done: make(chan struct{})}
+	db.snapshotReaders.Lock()
+	db.snapshotReaders.m[r] = struct{}{}
+	db.snapshotReaders.Unlock()
 	go func() {
+		defer func() {
+			db.chkMu.RUnlock()
+			db.snapshotReaders.Lock()
+			delete(db.snapshotReaders.m, r)
+			db.snapshotReaders.Unlock()
+			close(r.done)
+		}()
 		walFile, err := os.Open(db.WALPath())
 		if err != nil {
 			pw.CloseWithError(err)
@@ -2436,7 +2473,19 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
 		_ = pw.Close()
 	}()
 
-	return pos, pr, nil
+	return pos, r, nil
+}
+
+func (db *DB) closeSnapshotReaders() {
+	db.snapshotReaders.Lock()
+	readers := make([]*snapshotReadCloser, 0, len(db.snapshotReaders.m))
+	for r := range db.snapshotReaders.m {
+		readers = append(readers, r)
+	}
+	db.snapshotReaders.Unlock()
+	for _, r := range readers {
+		_ = r.Close()
+	}
 }
 
 // Compact performs a compaction of the LTX file at the previous level into dstLevel.
@@ -2467,6 +2516,7 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer r.(io.Closer).Close()
 	info, err := db.Replica.Client.WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
 	if err != nil {
 		return info, err
