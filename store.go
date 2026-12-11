@@ -277,10 +277,10 @@ func (s *Store) Open(ctx context.Context) error {
 }
 
 func (s *Store) Close(ctx context.Context) (err error) {
-	// Stop the compaction, snapshot & retention monitors before closing the
-	// databases so no snapshot is still reading a database's file handle.
+	// Cancel monitors first to stop scheduling new work. DB.Close owns and
+	// joins snapshot encoders, so a stalled backend upload cannot prevent the
+	// final WAL sync. Wait for the remaining monitor work after the flush.
 	s.cancel()
-	s.wg.Wait()
 
 	s.mu.Lock()
 	dbs := slices.Clone(s.dbs)
@@ -298,7 +298,29 @@ func (s *Store) Close(ctx context.Context) (err error) {
 		}
 	}
 
+	if e := s.waitForMonitors(ctx); e != nil && err == nil {
+		err = e
+	}
+
 	return err
+}
+
+// waitForMonitors bounds only the post-flush wait. A non-cooperative backend
+// may still be unwinding; it no longer owns any open database handles.
+func (s *Store) waitForMonitors(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-s.done:
+		return ErrShutdownInterrupted
+	}
 }
 
 func (s *Store) DBs() []*DB {
@@ -609,6 +631,9 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 		var notReadyDBs []string
 
 		for _, db := range s.DBs() {
+			if ctx.Err() != nil {
+				return
+			}
 			if !db.IsOpen() {
 				continue // skip disabled DBs
 			}
@@ -623,6 +648,9 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 				db.Logger.Error("compaction failed", "ltx_level", lvl.Level, "error", err)
 			}
 
+			if ctx.Err() != nil {
+				return
+			}
 			if lvl.Level == SnapshotLevel {
 				if err := s.EnforceSnapshotRetention(ctx, db); err != nil && !isShutdownError(ctx, err) {
 					db.Logger.Error("retention enforcement failed", "error", err)
