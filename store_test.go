@@ -892,7 +892,7 @@ func (c *slowSnapshotClient) WriteLTXFile(ctx context.Context, level int, minTXI
 	return &ltx.FileInfo{Level: level, MinTXID: minTXID, MaxTXID: maxTXID}, nil
 }
 
-func TestStore_Close_StopsMonitorsBeforeClosingDBs(t *testing.T) {
+func TestStore_Close_StopsSnapshotEncoderBeforeClosingDBs(t *testing.T) {
 	db, sqldb := testingutil.MustOpenDBs(t)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 	client := &slowSnapshotClient{
@@ -922,6 +922,8 @@ func TestStore_Close_StopsMonitorsBeforeClosingDBs(t *testing.T) {
 	<-client.started
 	require.NoError(t, s.Close(context.Background()))
 	if err := <-client.drained; err != nil {
-		require.ErrorIs(t, err, context.Canceled)
+		// Shutdown may cancel the encoder first or close its pipe first.
+		// A closed database handle or another read failure is not expected.
+		require.True(t, errors.Is(err, context.Canceled) || errors.Is(err, io.ErrClosedPipe), "unexpected snapshot termination: %v", err)
 	}
 }

@@ -80,6 +80,13 @@ type DB struct {
 	syncState syncState
 	syncDiag  diagState
 
+	// Snapshot admission is serialized by execSem. The registry remains
+	// populated until the encoder has released its checkpoint guard.
+	snapshotReaders struct {
+		sync.Mutex
+		m map[*snapshotReadCloser]struct{}
+	}
+
 	lastLTXPage *verifiedLTXPage
 
 	// last file info for each level
@@ -357,6 +364,7 @@ func NewDB(path string) *DB {
 		Logger:               slog.With(LogKeyDB, filepath.Base(path)),
 	}
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
+	db.snapshotReaders.m = make(map[*snapshotReadCloser]struct{})
 	db.openLTXFile = defaultOpenLTXFile
 
 	db.ctx, db.cancel = context.WithCancel(context.Background())
@@ -914,6 +922,10 @@ func (db *DB) Close(ctx context.Context) (err error) {
 		return err
 	}
 	defer db.execSem.Release(1)
+
+	// No new snapshots may register while execSem is held. Abort and join
+	// existing encoders before the final sync can checkpoint or close db.f.
+	db.closeSnapshotReaders()
 
 	// Perform a final db sync, if initialized.
 	if db.db != nil {
@@ -2871,20 +2883,40 @@ func (p *snapshotReadPosition) close() {
 
 type snapshotReadCloser struct {
 	*io.PipeReader
-	pos *snapshotReadPosition
+	cancel    context.CancelFunc
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (r *snapshotReadCloser) Close() error {
-	defer r.pos.close()
-	return r.PipeReader.Close()
+	r.closeOnce.Do(func() {
+		r.closeErr = r.PipeReader.Close()
+		r.cancel()
+	})
+	<-r.done
+	return r.closeErr
 }
 
-// SnapshotReader returns the current position of the database & a reader that contains a full database snapshot.
-// Internal checkpoints remain disabled until the reader reaches EOF or is
-// closed. Callers must close readers they do not fully consume; abandoning a
-// reader blocks checkpoints indefinitely.
+// SnapshotReader returns the current position and a full database snapshot.
+// Internal checkpoints remain disabled until encoding completes. Callers must
+// close readers they do not fully consume; Close aborts and joins encoding.
 func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.ReadCloser, error) {
-	pos, err := db.snapshotPosition(ctx)
+	if err := db.lockExec(ctx); err != nil {
+		return ltx.Pos{}, nil, err
+	}
+	defer db.execSem.Release(1)
+	if err := ctx.Err(); err != nil {
+		return ltx.Pos{}, nil, context.Cause(ctx)
+	}
+	db.mu.RLock()
+	open := db.opened && db.ctx.Err() == nil
+	db.mu.RUnlock()
+	if !open {
+		return ltx.Pos{}, nil, ErrDatabaseNotOpen
+	}
+
+	pos, err := db.snapshotPositionLocked()
 	if err != nil {
 		return ltx.Pos{}, nil, err
 	}
@@ -2897,18 +2929,18 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.ReadCloser, error
 	return pos.pos, r, nil
 }
 
-func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, error) {
-	if err := db.lockExec(ctx); err != nil {
-		return nil, err
-	}
-	defer db.execSem.Release(1)
-
+// snapshotPositionLocked captures the committed WAL boundary and acquires
+// checkpoint protection. The caller holds execSem through reader registration.
+func (db *DB) snapshotPositionLocked() (*snapshotReadPosition, error) {
 	pageSize := db.PageSize()
 	pos, err := db.Pos()
 
 	if pageSize == 0 {
 		db.Logger.Debug("page size not initialized yet", "pageSize", 0)
 		return nil, &DBNotReadyError{Reason: "page size not initialized"}
+	}
+	if db.f == nil {
+		return nil, &DBNotReadyError{Reason: "database file not initialized"}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("pos: %w", err)
@@ -2923,10 +2955,9 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 	}
 
 	// Acquire the checkpoint read lock while the executor semaphore is still
-	// held (the deferred release runs after this function returns). Every
-	// checkpoint takes chkMu under execSem, so this handoff guarantees no
-	// checkpoint can run between capturing pos and locking chkMu — the
-	// snapshot always matches the advertised position.
+	// held. Every checkpoint takes chkMu under execSem, so no checkpoint
+	// can run between capturing pos and locking chkMu — the snapshot always
+	// matches the advertised position.
 	db.chkMu.RLock()
 	return &snapshotReadPosition{
 		pos:          pos,
@@ -2984,91 +3015,120 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 	}
 	commit := uint32(fi.Size() / int64(pos.pageSize))
 
-	// Execute encoding in a separate goroutine so the caller can initialize before reading.
+	// Register before releasing execSem so Close cannot miss an encoder
+	// between position capture and starting the worker.
 	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(ctx)
+	r := &snapshotReadCloser{PipeReader: pr, cancel: cancel, done: make(chan struct{})}
+	db.snapshotReaders.Lock()
+	db.snapshotReaders.m[r] = struct{}{}
+	db.snapshotReaders.Unlock()
+
 	go func() {
-		defer pos.close()
+		err := db.encodeSnapshot(ctx, pos, pw, commit)
+		cancel()
+		pos.close()
 
-		walFile, err := os.Open(db.WALPath())
-		if err != nil {
-			pw.CloseWithError(err)
-			return
-		}
-		defer walFile.Close()
-
-		rd, err := NewWALReader(walFile, db.Logger.With(LogKeySubsystem, LogSubsystemWALReader))
-		if err != nil {
-			pw.CloseWithError(fmt.Errorf("new wal reader: %w", err))
-			return
-		}
-
-		// Map each changed page to the WAL offset of its latest committed version.
-		// Only include transactions committed within the snapshot's advertised WAL
-		// range, so later writes cannot change the state represented by this snapshot.
-		pageMap := make(map[uint32]int64)
-		var maxOffset int64
-		var walCommit uint32
-		if pos.walEndOffset > WALHeaderSize {
-			pageMap, maxOffset, walCommit, _, err = rd.pageMap(ctx, 0, pos.walEndOffset)
-			if err != nil {
-				pw.CloseWithError(fmt.Errorf("page map: %w", err))
-				return
-			}
-		}
-		if walCommit > 0 {
-			commit = walCommit
-		}
-
-		if maxOffset > pos.walEndOffset {
-			pw.CloseWithError(fmt.Errorf("snapshot wal read exceeded bound: max offset %d > end offset %d", maxOffset, pos.walEndOffset))
-			return
-		}
-		walOffset, walSize := snapshotHeaderWALRange(maxOffset, int64(WALFrameHeaderSize+pos.pageSize))
-
-		db.Logger.Debug("encode snapshot header",
-			"txid", pos.pos.TXID.String(),
-			"commit", commit,
-			"walOffset", walOffset,
-			"walSize", walSize,
-			"walEndOffset", pos.walEndOffset,
-			"salt1", rd.salt1,
-			"salt2", rd.salt2)
-
-		enc, err := ltx.NewEncoder(pw)
-		if err != nil {
-			pw.CloseWithError(fmt.Errorf("new ltx encoder: %w", err))
-			return
-		}
-		if err := enc.EncodeHeader(ltx.Header{
-			Version:   ltx.Version,
-			Flags:     ltx.HeaderFlagNoChecksum,
-			PageSize:  uint32(pos.pageSize),
-			Commit:    commit,
-			MinTXID:   1,
-			MaxTXID:   pos.pos.TXID,
-			Timestamp: time.Now().UnixMilli(),
-			WALOffset: walOffset,
-			WALSize:   walSize,
-			WALSalt1:  rd.salt1,
-			WALSalt2:  rd.salt2,
-		}); err != nil {
-			pw.CloseWithError(fmt.Errorf("encode ltx snapshot header: %w", err))
-			return
-		}
-
-		if err := db.writeLTXFromDB(ctx, enc, walFile, commit, pageMap); err != nil {
-			pw.CloseWithError(fmt.Errorf("write snapshot ltx: %w", err))
-			return
-		}
-
-		if err := enc.Close(); err != nil {
-			pw.CloseWithError(fmt.Errorf("close ltx snapshot encoder: %w", err))
-			return
-		}
-		_ = pw.Close()
+		// Publish EOF/error only after all encoder resources are released.
+		// The registry lock also serializes removal with Close and CRC64.
+		db.snapshotReaders.Lock()
+		delete(db.snapshotReaders.m, r)
+		_ = pw.CloseWithError(err)
+		close(r.done)
+		db.snapshotReaders.Unlock()
 	}()
+	return r, nil
+}
 
-	return &snapshotReadCloser{PipeReader: pr, pos: pos}, nil
+func (db *DB) encodeSnapshot(ctx context.Context, pos *snapshotReadPosition, w io.Writer, commit uint32) (err error) {
+	walFile, err := os.Open(db.WALPath())
+	if err != nil {
+		return err
+	}
+	defer walFile.Close()
+
+	rd, err := NewWALReader(walFile, db.Logger.With(LogKeySubsystem, LogSubsystemWALReader))
+	if err != nil {
+		return fmt.Errorf("new wal reader: %w", err)
+	}
+
+	// Map each changed page to the WAL offset of its latest committed version.
+	// Only include transactions committed within the snapshot's advertised WAL
+	// range, so later writes cannot change the state represented by this snapshot.
+	pageMap := make(map[uint32]int64)
+	var maxOffset int64
+	var walCommit uint32
+	if pos.walEndOffset > WALHeaderSize {
+		pageMap, maxOffset, walCommit, _, err = rd.pageMap(ctx, 0, pos.walEndOffset)
+		if err != nil {
+			return fmt.Errorf("page map: %w", err)
+		}
+	}
+	if walCommit > 0 {
+		commit = walCommit
+	}
+
+	if maxOffset > pos.walEndOffset {
+		return fmt.Errorf("snapshot wal read exceeded bound: max offset %d > end offset %d", maxOffset, pos.walEndOffset)
+	}
+	walOffset, walSize := snapshotHeaderWALRange(maxOffset, int64(WALFrameHeaderSize+pos.pageSize))
+
+	db.Logger.Debug("encode snapshot header",
+		"txid", pos.pos.TXID.String(),
+		"commit", commit,
+		"walOffset", walOffset,
+		"walSize", walSize,
+		"walEndOffset", pos.walEndOffset,
+		"salt1", rd.salt1,
+		"salt2", rd.salt2)
+
+	enc, err := ltx.NewEncoder(w)
+	if err != nil {
+		return fmt.Errorf("new ltx encoder: %w", err)
+	}
+	defer func() {
+		if e := enc.Cleanup(); e != nil {
+			err = errors.Join(err, fmt.Errorf("cleanup snapshot encoder: %w", e))
+		}
+	}()
+	if err := enc.EncodeHeader(ltx.Header{
+		Version:   ltx.Version,
+		Flags:     ltx.HeaderFlagNoChecksum,
+		PageSize:  uint32(pos.pageSize),
+		Commit:    commit,
+		MinTXID:   1,
+		MaxTXID:   pos.pos.TXID,
+		Timestamp: time.Now().UnixMilli(),
+		WALOffset: walOffset,
+		WALSize:   walSize,
+		WALSalt1:  rd.salt1,
+		WALSalt2:  rd.salt2,
+	}); err != nil {
+		return fmt.Errorf("encode ltx snapshot header: %w", err)
+	}
+
+	if err := db.writeLTXFromDB(ctx, enc, walFile, commit, pageMap); err != nil {
+		return fmt.Errorf("write snapshot ltx: %w", err)
+	}
+
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close ltx snapshot encoder: %w", err)
+	}
+	return nil
+}
+
+func (db *DB) closeSnapshotReaders() {
+	db.snapshotReaders.Lock()
+	readers := make([]*snapshotReadCloser, 0, len(db.snapshotReaders.m))
+	for r := range db.snapshotReaders.m {
+		readers = append(readers, r)
+	}
+	db.snapshotReaders.Unlock()
+
+	// Never wait while holding the registry mutex: encoder exit needs it.
+	for _, r := range readers {
+		_ = r.Close()
+	}
 }
 
 func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
@@ -3412,17 +3472,20 @@ func (db *DB) monitor() {
 }
 
 // CRC64 returns a CRC-64 ISO checksum of the database and its current position.
-//
-// This function obtains a read lock so it prevents syncs from occurring until
-// the operation is complete. The database will still be usable but it will be
-// unable to checkpoint during this time.
-//
-// If dst is set, the database file is copied to that location before checksum.
+// It serializes with syncs and checkpoints. It returns a transient error while
+// snapshot encoding prevents the checkpoint needed for a fresh checksum.
 func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 	if err := db.lockExec(ctx); err != nil {
 		return 0, ltx.Pos{}, err
 	}
 	defer db.execSem.Release(1)
+
+	db.snapshotReaders.Lock()
+	active := len(db.snapshotReaders.m) != 0
+	db.snapshotReaders.Unlock()
+	if active {
+		return 0, ltx.Pos{}, fmt.Errorf("cannot checksum database while a snapshot encoder is active")
+	}
 
 	exec, err := db.newSyncExecutor(ctx)
 	if err != nil {
@@ -3435,6 +3498,10 @@ func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 	// Force a RESTART checkpoint to ensure the database is at the start of the WAL.
 	if _, err := db.checkpointWithExecutor(ctx, CheckpointModeRestart, exec); err != nil {
 		return 0, ltx.Pos{}, err
+	}
+
+	if !exec.checkpointAttempted {
+		return 0, ltx.Pos{}, fmt.Errorf("cannot checksum database: checkpoint skipped")
 	}
 
 	// Seek to the beginning of the db file descriptor and checksum whole file.
